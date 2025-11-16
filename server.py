@@ -29,6 +29,10 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 import uvicorn
+import sqlite3
+import threading
+from collections import deque, defaultdict
+from datetime import datetime, timedelta
 
 # Constants
 DEFAULT_MODEL = "mlx-community/Qwen3-Embedding-8B-4bit-DWQ"
@@ -108,7 +112,12 @@ class ServerConfig:
     enable_cors: bool = os.getenv("ENABLE_CORS", "true").lower() == "true"
     max_concurrent_requests: int = int(os.getenv("MAX_CONCURRENT_REQUESTS", str(DEFAULT_MAX_CONCURRENT_REQUESTS)))
     cors_origins: List[str] = None
-    
+
+    # Metrics configuration
+    metrics_db_path: str = os.getenv("METRICS_DB_PATH", "./metrics.db")
+    metrics_retention_days: int = int(os.getenv("METRICS_RETENTION_DAYS", "30"))
+    metrics_bucket_size_seconds: int = int(os.getenv("METRICS_BUCKET_SIZE_SECONDS", "60"))
+
     def __post_init__(self):
         """Validate configuration"""
         if self.cors_origins is None:
@@ -121,6 +130,10 @@ class ServerConfig:
             raise ValueError("port must be between 1 and 65535")
         if self.max_concurrent_requests < 1:
             raise ValueError("max_concurrent_requests must be at least 1")
+        if self.metrics_retention_days < 1:
+            raise ValueError("metrics_retention_days must be at least 1")
+        if self.metrics_bucket_size_seconds < 1:
+            raise ValueError("metrics_bucket_size_seconds must be at least 1")
 
 # Load configuration
 config = ServerConfig()
@@ -411,8 +424,424 @@ class ModelManager:
             "models": models_status
         }
 
+
+class MetricsTracker:
+    """
+    Comprehensive metrics tracking with SQLite persistence.
+
+    Tracks requests, tokens, latency, errors, and batch sizes with 30-day retention.
+    Provides real-time statistics and historical data analysis.
+    """
+
+    def __init__(self, config: ServerConfig):
+        self.config = config
+        self.db_path = config.metrics_db_path
+        self.retention_days = config.metrics_retention_days
+        self.bucket_size = config.metrics_bucket_size_seconds
+
+        # In-memory data structures for real-time tracking
+        self._lock = threading.Lock()
+
+        # Request tracking
+        self.total_requests = 0
+        self.total_success = 0
+        self.total_errors = 0
+        self.request_timestamps = deque(maxlen=10000)  # Keep last 10k requests for rate calc
+
+        # Token tracking
+        self.total_tokens = 0
+        self.token_history = deque(maxlen=10000)  # (timestamp, token_count)
+
+        # Per-model tracking
+        self.model_requests = defaultdict(int)
+        self.model_tokens = defaultdict(int)
+        self.model_request_timestamps = defaultdict(lambda: deque(maxlen=1000))
+        self.model_token_history = defaultdict(lambda: deque(maxlen=1000))
+
+        # Latency tracking (milliseconds)
+        self.latency_samples = deque(maxlen=10000)  # Keep recent samples for percentile calc
+
+        # Error tracking
+        self.errors_by_type = defaultdict(int)
+
+        # Batch size tracking
+        self.batch_sizes = deque(maxlen=10000)
+
+        # Database setup
+        self._init_database()
+
+        # Background task for periodic DB writes
+        self._last_db_write = time.time()
+        self._write_interval = 60  # Write to DB every 60 seconds
+
+        logger.info(f"MetricsTracker initialized with {self.retention_days}-day retention")
+
+    def _init_database(self):
+        """Initialize SQLite database and create tables"""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+
+            # Create metrics table with time bucketing
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS metrics_buckets (
+                    bucket_time INTEGER PRIMARY KEY,
+                    model_name TEXT,
+                    requests INTEGER DEFAULT 0,
+                    tokens INTEGER DEFAULT 0,
+                    errors INTEGER DEFAULT 0,
+                    latency_p50 REAL,
+                    latency_p95 REAL,
+                    latency_p99 REAL,
+                    avg_batch_size REAL
+                )
+            ''')
+
+            # Create index for faster queries
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_bucket_time
+                ON metrics_buckets(bucket_time DESC)
+            ''')
+
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_model_time
+                ON metrics_buckets(model_name, bucket_time DESC)
+            ''')
+
+            # Create error log table
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS error_log (
+                    timestamp INTEGER,
+                    error_type TEXT,
+                    error_message TEXT,
+                    model_name TEXT
+                )
+            ''')
+
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_error_timestamp
+                ON error_log(timestamp DESC)
+            ''')
+
+            conn.commit()
+            conn.close()
+
+            # Clean up old data
+            self._cleanup_old_data()
+
+        except Exception as e:
+            logger.error(f"Failed to initialize metrics database: {e}")
+
+    def _cleanup_old_data(self):
+        """Remove data older than retention period"""
+        try:
+            cutoff_time = int(time.time()) - (self.retention_days * 86400)
+
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+
+            cursor.execute('DELETE FROM metrics_buckets WHERE bucket_time < ?', (cutoff_time,))
+            cursor.execute('DELETE FROM error_log WHERE timestamp < ?', (cutoff_time,))
+
+            deleted_metrics = cursor.rowcount
+            conn.commit()
+            conn.close()
+
+            if deleted_metrics > 0:
+                logger.info(f"Cleaned up {deleted_metrics} old metrics records")
+
+        except Exception as e:
+            logger.error(f"Failed to cleanup old metrics: {e}")
+
+    def record_request(self, model_name: str, success: bool = True, error_type: Optional[str] = None):
+        """Record a request with model and success status"""
+        with self._lock:
+            timestamp = time.time()
+
+            self.total_requests += 1
+            if success:
+                self.total_success += 1
+            else:
+                self.total_errors += 1
+                if error_type:
+                    self.errors_by_type[error_type] += 1
+
+            self.request_timestamps.append(timestamp)
+            self.model_requests[model_name] += 1
+            self.model_request_timestamps[model_name].append(timestamp)
+
+            # Check if we need to write to DB
+            if timestamp - self._last_db_write > self._write_interval:
+                self._flush_to_database()
+
+    def record_tokens(self, model_name: str, token_count: int):
+        """Record token usage for a request"""
+        with self._lock:
+            timestamp = time.time()
+
+            self.total_tokens += token_count
+            self.token_history.append((timestamp, token_count))
+
+            self.model_tokens[model_name] += token_count
+            self.model_token_history[model_name].append((timestamp, token_count))
+
+    def record_latency(self, latency_ms: float):
+        """Record request latency in milliseconds"""
+        with self._lock:
+            self.latency_samples.append(latency_ms)
+
+    def record_batch_size(self, batch_size: int):
+        """Record batch size"""
+        with self._lock:
+            self.batch_sizes.append(batch_size)
+
+    def record_error(self, error_type: str, error_message: str, model_name: Optional[str] = None):
+        """Record an error with details"""
+        with self._lock:
+            timestamp = int(time.time())
+
+            try:
+                conn = sqlite3.connect(self.db_path)
+                cursor = conn.cursor()
+                cursor.execute(
+                    'INSERT INTO error_log (timestamp, error_type, error_message, model_name) VALUES (?, ?, ?, ?)',
+                    (timestamp, error_type, error_message, model_name)
+                )
+                conn.commit()
+                conn.close()
+            except Exception as e:
+                logger.error(f"Failed to record error to database: {e}")
+
+    def _calculate_percentile(self, data: list, percentile: float) -> Optional[float]:
+        """Calculate percentile from a list of values"""
+        if not data:
+            return None
+
+        sorted_data = sorted(data)
+        index = int(len(sorted_data) * percentile)
+        index = min(index, len(sorted_data) - 1)
+        return sorted_data[index]
+
+    def _calculate_rate(self, timestamps: deque, window_seconds: float) -> float:
+        """Calculate rate (items per minute) from timestamps within a time window"""
+        if not timestamps:
+            return 0.0
+
+        current_time = time.time()
+        cutoff_time = current_time - window_seconds
+
+        # Count timestamps within window
+        count = sum(1 for ts in timestamps if ts >= cutoff_time)
+
+        # Convert to per-minute rate
+        rate_per_second = count / window_seconds
+        rate_per_minute = rate_per_second * 60
+
+        return rate_per_minute
+
+    def _calculate_token_rate(self, token_history: deque, window_seconds: float) -> float:
+        """Calculate tokens per second from token history within a time window"""
+        if not token_history:
+            return 0.0
+
+        current_time = time.time()
+        cutoff_time = current_time - window_seconds
+
+        # Sum tokens within window
+        total_tokens = sum(tokens for ts, tokens in token_history if ts >= cutoff_time)
+
+        # Calculate rate
+        return total_tokens / window_seconds if window_seconds > 0 else 0.0
+
+    def _flush_to_database(self):
+        """Flush current metrics to database"""
+        try:
+            current_bucket = int(time.time() / self.bucket_size) * self.bucket_size
+
+            # Calculate current percentiles
+            p50 = self._calculate_percentile(list(self.latency_samples), 0.50)
+            p95 = self._calculate_percentile(list(self.latency_samples), 0.95)
+            p99 = self._calculate_percentile(list(self.latency_samples), 0.99)
+            avg_batch = sum(self.batch_sizes) / len(self.batch_sizes) if self.batch_sizes else 0
+
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+
+            # Write overall metrics
+            cursor.execute('''
+                INSERT OR REPLACE INTO metrics_buckets
+                (bucket_time, model_name, requests, tokens, errors, latency_p50, latency_p95, latency_p99, avg_batch_size)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (current_bucket, '__overall__', self.total_success, self.total_tokens, self.total_errors, p50, p95, p99, avg_batch))
+
+            # Write per-model metrics
+            for model_name in self.model_requests.keys():
+                cursor.execute('''
+                    INSERT OR REPLACE INTO metrics_buckets
+                    (bucket_time, model_name, requests, tokens, errors, latency_p50, latency_p95, latency_p99, avg_batch_size)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    current_bucket,
+                    model_name,
+                    self.model_requests[model_name],
+                    self.model_tokens.get(model_name, 0),
+                    0,  # Per-model errors not currently tracked
+                    p50,
+                    p95,
+                    p99,
+                    avg_batch
+                ))
+
+            conn.commit()
+            conn.close()
+
+            self._last_db_write = time.time()
+
+        except Exception as e:
+            logger.error(f"Failed to flush metrics to database: {e}")
+
+    def get_stats(self) -> Dict[str, Any]:
+        """Get comprehensive statistics"""
+        with self._lock:
+            # Calculate rates for different time windows
+            rpm_1min = self._calculate_rate(self.request_timestamps, 60)
+            rpm_5min = self._calculate_rate(self.request_timestamps, 300)
+            rpm_15min = self._calculate_rate(self.request_timestamps, 900)
+
+            tps_1min = self._calculate_token_rate(self.token_history, 60)
+            tps_5min = self._calculate_token_rate(self.token_history, 300)
+            tps_15min = self._calculate_token_rate(self.token_history, 900)
+
+            # Calculate percentiles
+            p50 = self._calculate_percentile(list(self.latency_samples), 0.50)
+            p95 = self._calculate_percentile(list(self.latency_samples), 0.95)
+            p99 = self._calculate_percentile(list(self.latency_samples), 0.99)
+
+            # Batch size statistics
+            batch_p50 = self._calculate_percentile(list(self.batch_sizes), 0.50)
+            batch_p95 = self._calculate_percentile(list(self.batch_sizes), 0.95)
+            batch_avg = sum(self.batch_sizes) / len(self.batch_sizes) if self.batch_sizes else 0
+
+            # Per-model stats
+            per_model = {}
+            for model_name in self.model_requests.keys():
+                model_rpm = self._calculate_rate(self.model_request_timestamps[model_name], 60)
+                model_tps = self._calculate_token_rate(self.model_token_history[model_name], 60)
+
+                per_model[model_name] = {
+                    "requests_per_minute": round(model_rpm, 2),
+                    "tokens_per_second": round(model_tps, 2),
+                    "total_requests": self.model_requests[model_name],
+                    "total_tokens": self.model_tokens.get(model_name, 0)
+                }
+
+            # Calculate error rate
+            error_rate = (self.total_errors / self.total_requests * 100) if self.total_requests > 0 else 0.0
+
+            return {
+                "overall": {
+                    "requests_per_minute": {
+                        "1min": round(rpm_1min, 2),
+                        "5min": round(rpm_5min, 2),
+                        "15min": round(rpm_15min, 2)
+                    },
+                    "tokens_per_second": {
+                        "1min": round(tps_1min, 2),
+                        "5min": round(tps_5min, 2),
+                        "15min": round(tps_15min, 2)
+                    },
+                    "total_requests": self.total_requests,
+                    "total_success": self.total_success,
+                    "total_errors": self.total_errors,
+                    "total_tokens": self.total_tokens,
+                    "error_rate_percent": round(error_rate, 2)
+                },
+                "per_model": per_model,
+                "latency_ms": {
+                    "p50": round(p50, 2) if p50 is not None else None,
+                    "p95": round(p95, 2) if p95 is not None else None,
+                    "p99": round(p99, 2) if p99 is not None else None,
+                    "samples": len(self.latency_samples)
+                },
+                "batch_sizes": {
+                    "avg": round(batch_avg, 2),
+                    "p50": batch_p50,
+                    "p95": batch_p95,
+                    "samples": len(self.batch_sizes)
+                },
+                "errors_by_type": dict(self.errors_by_type)
+            }
+
+    def get_historical_stats(self, hours: int = 24) -> Dict[str, Any]:
+        """Get historical statistics from database"""
+        try:
+            cutoff_time = int(time.time()) - (hours * 3600)
+
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+
+            # Get overall historical stats
+            cursor.execute('''
+                SELECT
+                    SUM(requests) as total_requests,
+                    SUM(tokens) as total_tokens,
+                    SUM(errors) as total_errors,
+                    AVG(latency_p50) as avg_p50,
+                    AVG(latency_p95) as avg_p95,
+                    AVG(latency_p99) as avg_p99
+                FROM metrics_buckets
+                WHERE bucket_time >= ? AND model_name = '__overall__'
+            ''', (cutoff_time,))
+
+            overall_row = cursor.fetchone()
+
+            # Get per-model historical stats
+            cursor.execute('''
+                SELECT
+                    model_name,
+                    SUM(requests) as total_requests,
+                    SUM(tokens) as total_tokens
+                FROM metrics_buckets
+                WHERE bucket_time >= ? AND model_name != '__overall__'
+                GROUP BY model_name
+            ''', (cutoff_time,))
+
+            per_model_rows = cursor.fetchall()
+
+            conn.close()
+
+            # Format results
+            per_model = {}
+            for row in per_model_rows:
+                model_name, requests, tokens = row
+                per_model[model_name] = {
+                    "requests": requests or 0,
+                    "tokens": tokens or 0
+                }
+
+            return {
+                "time_window_hours": hours,
+                "overall": {
+                    "requests": overall_row[0] or 0,
+                    "tokens": overall_row[1] or 0,
+                    "errors": overall_row[2] or 0,
+                    "avg_latency_p50_ms": round(overall_row[3], 2) if overall_row[3] else None,
+                    "avg_latency_p95_ms": round(overall_row[4], 2) if overall_row[4] else None,
+                    "avg_latency_p99_ms": round(overall_row[5], 2) if overall_row[5] else None
+                },
+                "per_model": per_model
+            }
+
+        except Exception as e:
+            logger.error(f"Failed to get historical stats: {e}")
+            return {"error": str(e)}
+
+
 # Initialize model manager
 model_manager = ModelManager(config)
+
+# Initialize metrics tracker
+metrics_tracker = MetricsTracker(config)
 
 # Pydantic models with validation
 class EmbedRequest(BaseModel):
@@ -611,27 +1040,37 @@ if config.enable_cors:
 # Request logging middleware
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
-    """Log HTTP requests with timing"""
+    """Log HTTP requests with timing and metrics tracking"""
     start_time = time.time()
-    
+
     # Process request
     try:
         response = await call_next(request)
         process_time = (time.time() - start_time) * 1000
-        
+
+        # Track latency for embedding endpoints
+        if request.url.path in ["/embed", "/embed_batch", "/v1/embeddings"]:
+            metrics_tracker.record_latency(process_time)
+
         # Log successful requests
         logger.info(
             f"{request.method} {request.url.path} "
             f"- Status: {response.status_code} "
             f"- Time: {process_time:.2f}ms"
         )
-        
+
         # Add processing time header
         response.headers["X-Process-Time"] = str(process_time)
         return response
-        
+
     except Exception as e:
         process_time = (time.time() - start_time) * 1000
+
+        # Track error
+        error_type = type(e).__name__
+        if request.url.path in ["/embed", "/embed_batch", "/v1/embeddings"]:
+            metrics_tracker.record_error(error_type, str(e))
+
         logger.error(
             f"{request.method} {request.url.path} "
             f"- Error: {e} "
@@ -668,22 +1107,32 @@ async def root():
 async def embed_single(request: EmbedRequest):
     """
     Generate embedding for a single text.
-    
+
     This endpoint processes one text at a time and returns
     a normalized embedding vector by default.
     """
     try:
         start_time = time.time()
-        
+
         # Generate embedding
         embeddings, model_used, embedding_dim = await model_manager.generate_embeddings(
             [request.text],
             model_name=request.model,
             normalize=request.normalize
         )
-        
+
+        # Count tokens for metrics
+        _, tokenizer = model_manager.models[model_used]
+        tokens = tokenizer.encode(request.text)
+        token_count = min(len(tokens), config.max_text_length)
+
+        # Track metrics
+        metrics_tracker.record_request(model_used, success=True)
+        metrics_tracker.record_tokens(model_used, token_count)
+        metrics_tracker.record_batch_size(1)  # Single text
+
         processing_time = (time.time() - start_time) * 1000
-        
+
         return EmbedResponse(
             embedding=embeddings[0].tolist(),
             model=model_used,
@@ -691,9 +1140,15 @@ async def embed_single(request: EmbedRequest):
             normalized=request.normalize,
             processing_time_ms=processing_time
         )
-        
+
     except Exception as e:
         logger.error(f"Embedding generation failed: {e}", exc_info=True)
+
+        # Track error in metrics
+        error_type = type(e).__name__
+        model_name = request.model or config.model_name
+        metrics_tracker.record_request(model_name, success=False, error_type=error_type)
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Embedding generation failed: {str(e)}"
@@ -708,22 +1163,35 @@ async def embed_single(request: EmbedRequest):
 async def embed_batch(request: BatchEmbedRequest):
     """
     Generate embeddings for multiple texts.
-    
+
     This endpoint efficiently processes multiple texts in batch,
     with automatic chunking for large requests.
     """
     try:
         start_time = time.time()
-        
+
         # Process all texts
         embeddings, model_used, embedding_dim = await model_manager.generate_embeddings(
             request.texts,
             model_name=request.model,
             normalize=request.normalize
         )
-        
+
+        # Count tokens for metrics
+        _, tokenizer = model_manager.models[model_used]
+        total_tokens = 0
+        for text in request.texts:
+            tokens = tokenizer.encode(text)
+            token_count = min(len(tokens), config.max_text_length)
+            total_tokens += token_count
+
+        # Track metrics
+        metrics_tracker.record_request(model_used, success=True)
+        metrics_tracker.record_tokens(model_used, total_tokens)
+        metrics_tracker.record_batch_size(len(request.texts))
+
         processing_time = (time.time() - start_time) * 1000
-        
+
         return BatchEmbedResponse(
             embeddings=embeddings.tolist(),
             model=model_used,
@@ -732,9 +1200,15 @@ async def embed_batch(request: BatchEmbedRequest):
             normalized=request.normalize,
             processing_time_ms=processing_time
         )
-        
+
     except Exception as e:
         logger.error(f"Batch embedding generation failed: {e}", exc_info=True)
+
+        # Track error in metrics
+        error_type = type(e).__name__
+        model_name = request.model or config.model_name
+        metrics_tracker.record_request(model_name, success=False, error_type=error_type)
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Batch embedding generation failed: {str(e)}"
@@ -785,6 +1259,11 @@ async def create_embeddings(request: OpenAIEmbeddingRequest):
             token_count = min(len(tokens), config.max_text_length)
             total_tokens += token_count
 
+        # Track metrics
+        metrics_tracker.record_request(model_used, success=True)
+        metrics_tracker.record_tokens(model_used, total_tokens)
+        metrics_tracker.record_batch_size(len(texts))
+
         # Format embeddings based on encoding format
         embedding_data = []
         for idx, embedding in enumerate(embeddings):
@@ -821,6 +1300,12 @@ async def create_embeddings(request: OpenAIEmbeddingRequest):
         raise
     except Exception as e:
         logger.error(f"OpenAI embeddings generation failed: {e}", exc_info=True)
+
+        # Track error in metrics
+        error_type = type(e).__name__
+        model_name = request.model or config.model_name
+        metrics_tracker.record_request(model_name, success=False, error_type=error_type)
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Embedding generation failed: {str(e)}"
@@ -874,14 +1359,18 @@ async def health_check():
         )
 
 @app.get("/metrics", tags=["Monitoring"])
-async def get_metrics():
+async def get_metrics(historical_hours: Optional[int] = None):
     """
     Get detailed metrics and configuration.
-    
+
     Returns comprehensive information about the service,
     including configuration, model status, and performance metrics.
+
+    Query Parameters:
+    - historical_hours: Include historical data for the specified number of hours (optional)
     """
-    return {
+    response = {
+        "performance": metrics_tracker.get_stats(),
         "models": model_manager.get_status(),
         "config": {
             "host": config.host,
@@ -889,10 +1378,17 @@ async def get_metrics():
             "max_batch_size": config.max_batch_size,
             "max_text_length": config.max_text_length,
             "max_concurrent_requests": config.max_concurrent_requests,
-            "cors_enabled": config.enable_cors
+            "cors_enabled": config.enable_cors,
+            "metrics_retention_days": config.metrics_retention_days
         },
         "version": app.version
     }
+
+    # Add historical data if requested
+    if historical_hours is not None and historical_hours > 0:
+        response["historical"] = metrics_tracker.get_historical_stats(historical_hours)
+
+    return response
 
 @app.get("/models", tags=["Models"])
 async def list_models():
