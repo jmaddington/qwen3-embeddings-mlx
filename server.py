@@ -62,7 +62,7 @@ for model_name, config in AVAILABLE_MODELS.items():
     for alias in config.get("alias", []):
         MODEL_ALIASES[alias.lower()] = model_name
 MIN_BATCH_SIZE = 1
-DEFAULT_MAX_BATCH = 32  # Limited to prevent MLX buffer cache bloat
+DEFAULT_MAX_BATCH = 64  # Limited to prevent MLX buffer cache bloat
 DEFAULT_MAX_LENGTH = 8192
 DEFAULT_PORT = 8000
 DEFAULT_HOST = "0.0.0.0"

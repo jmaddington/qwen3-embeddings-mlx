@@ -82,7 +82,7 @@ Environment variables control server behavior:
 - `MODEL_NAME`: MLX model to use (default: `mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ`)
 - `PORT`: Server port (default: 8000)
 - `HOST`: Server host (default: 0.0.0.0)
-- `MAX_BATCH_SIZE`: Max texts per batch (default: 32)
+- `MAX_BATCH_SIZE`: Max texts per batch (default: 64)
 - `MAX_TEXT_LENGTH`: Max tokens per text (default: 8192)
 - `LOG_LEVEL`: Logging level (default: INFO)
 - `ENABLE_CORS`: Enable CORS (default: true)

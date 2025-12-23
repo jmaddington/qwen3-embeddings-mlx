@@ -80,3 +80,9 @@ site/
 *.orig
 temp/
 tmp/
+
+# Claude Code
+.claude/
+
+# Server runtime
+.server.pid
